@@ -1,0 +1,213 @@
+"""Run the installer and simulated Claude Code events in isolated directories."""
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from xml.etree import ElementTree
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SETUP = ROOT / "claude_setup.py"
+GOAL = "注文の二重登録を防ぐ"
+
+
+class WorklogTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        base = Path(temp.name)
+        self.conf = base / "user's folder" / "設定" / ".claude"
+        self.config = self.conf / "settings.json"
+        self.logs = self.conf / "worklog"
+        self.project = base / "java-project"
+        self.other = base / "web-project"
+        for directory in (self.project / ".git", self.project / "src", self.other / ".git"):
+            directory.mkdir(parents=True)
+
+        self.env = dict(os.environ, CLAUDE_CONFIG_DIR=str(self.conf))
+        self.env.pop("CLAUDE_PROJECT_DIR", None)
+        self.env.pop("CLAUDE_SESSION_ID", None)
+        self.env.pop("CLAUDE_SKILL_DIR", None)
+        self.conf.mkdir(parents=True)
+        self.original_hook = {"hooks": [{"type": "command", "command": "echo ok"}]}
+        self.original = {
+            "language": "日本語",
+            "permissions": {"allow": ["Read"]},
+            "hooks": {"Stop": [self.original_hook], "SessionStart": [self.original_hook]},
+        }
+        self.original_bytes = json.dumps(self.original).encode()
+        self.config.write_bytes(self.original_bytes)
+        self.setup_command("install")
+        self.hooks = json.loads(self.config.read_bytes())["hooks"]
+
+    def execute(self, command, folder=None, *, stdin=None, ok=True):
+        result = subprocess.run(
+            command, cwd=folder or self.project, env=self.env, input=stdin,
+            shell=isinstance(command, str), text=True, encoding="utf-8",
+            capture_output=True, timeout=15,
+        )
+        self.assertEqual(result.returncode == 0, ok, (command, result.stdout, result.stderr))
+        return result.stdout
+
+    def setup_command(self, mode, folder=None, ok=True):
+        return self.execute([sys.executable, "-I", str(SETUP), mode], folder, ok=ok)
+
+    def fire(self, event, sid="alpha", folder=None, **kwargs):
+        command = self.hooks[event][-1]["hooks"][0]["command"]
+        payload = dict(
+            hook_event_name=event, session_id=sid, cwd=str(folder or self.project), **kwargs
+        )
+        out = self.execute(command, folder, stdin=json.dumps(payload))
+        response = json.loads(out) if out else {}
+        self.assertNotIn("systemMessage", response)
+        return response
+
+    def task(self, tool, args=None, reply=None, uid="", **kwargs):
+        return self.fire(
+            "PostToolUse", tool_name=tool, tool_input=args or {},
+            tool_response=reply or {}, tool_use_id=uid, **kwargs,
+        )
+
+    def stop(self, message, again=False, **kwargs):
+        return self.fire(
+            "Stop", last_assistant_message=message, stop_hook_active=again, **kwargs
+        )
+
+    def where(self, session="alpha"):
+        skill = self.conf / "skills" / "where"
+        text = (skill / "SKILL.md").read_text(encoding="utf-8")
+        command = re.search(r"!`([^`]+)`", text)[1]
+        command = command.replace("${CLAUDE_SKILL_DIR}", str(skill))
+        command = command.replace("${CLAUDE_SESSION_ID}", session)
+        return self.execute(command), command
+
+    def chart_path(self):
+        return Path(re.search(r"図のパス (.*)", self.where()[0])[1])
+
+    def test_setup_preserves_existing_settings_and_edits(self):
+        self.setup_command("check")
+        installed = self.config.read_bytes()
+        self.assertEqual(self.hooks["Stop"][0], self.original_hook)
+        self.setup_command("install")
+        self.assertEqual(self.config.read_bytes(), installed)
+        backups = list((self.conf / "worklog-backups").glob("*.json"))
+        self.assertEqual([p.read_bytes() for p in backups], [self.original_bytes])
+
+        self.task("Edit")
+        self.stop("**変更｜完了** 動作を確認しました。")
+        chart = self.chart_path()
+        rule = self.conf / "rules" / "claude-work-replies.md"
+        rule.write_text("利用者が編集済み", encoding="utf-8")
+        self.setup_command("install", ok=False)
+        self.setup_command("check", ok=False)
+        self.setup_command("uninstall")
+        self.assertEqual(json.loads(self.config.read_bytes()), self.original)
+        self.assertEqual(rule.read_text(encoding="utf-8"), "利用者が編集済み")
+        self.assertTrue(chart.is_file())
+        self.assertFalse((self.conf / "hooks" / "claude_work.py").exists())
+
+        for invalid in ("notjson", '{"hooks": {}, "hooks": {}}', '{"disableAllHooks": true}'):
+            self.config.write_text(invalid, encoding="utf-8")
+            self.setup_command("install", ok=False)
+            self.assertEqual(self.config.read_text(encoding="utf-8"), invalid)
+
+    def test_simple_reply_and_resume(self):
+        self.assertIn("まだ", self.setup_command("map"))
+        self.assertFalse(self.fire("SessionStart"))
+        self.assertFalse(self.stop("短い質問への答えです。"))
+        self.assertIn("まだ", self.where()[0])
+        self.task("Edit", uid="e1")
+        self.task("Edit", uid="e1")
+        self.assertIn("編集1回", self.setup_command("status", self.project / "src"))
+        self.assertEqual(self.stop("直しました。")["decision"], "block")
+        self.assertFalse(self.stop(
+            f"**{GOAL}｜調査中** 同じ注文が2件登録されました。\n**次** 発行処理を確認します。",
+            again=True,
+        ))
+        for source in ("compact", "resume"):
+            self.assertIn(GOAL, str(self.fire("SessionStart", source=source)))
+        self.assertIn("別セッション", str(self.fire("SessionStart", sid="new")))
+        self.assertFalse(self.fire("SessionStart", folder=self.other))
+        self.assertIn("まだ", self.setup_command("map", self.other))
+        self.task("Edit", sid="beta")
+        self.stop("**別の課題｜完了** 文言を修正し、表示を確認しました。", sid="beta")
+        self.assertNotIn("別の課題", self.where()[0])
+        self.assertIn("別の課題", self.where("beta")[0])
+        self.assertIn("別セッション", self.where("new")[0])
+
+    def test_history_and_map(self):
+        self.task("TaskCreate", {"subject": GOAL + "｜一意制約を追加する"}, {"task": {"id": "1"}})
+        self.task("TaskUpdate", {"taskId": "1", "status": "in_progress"})
+        self.assertIn("一意制約を追加する", self.setup_command("status"))
+        self.task("TaskUpdate", {"taskId": "1", "status": "completed"})
+        self.assertFalse(self.stop(
+            f"**{GOAL}｜実装済み** 注文キーに一意制約を追加しました。\n"
+            "**判断** タブが異なるため、DB側で重複を防ぎます。\n**次** 連続送信を試します。"
+        ))
+        self.task("Bash")
+        self.assertFalse(self.stop(
+            f"**{GOAL}｜検証中** 同じ注文を2回続けて送り、登録は1件でした。\n"
+            "**未確認** 同じ注文が同時に届いた場合の登録件数\n**次** 2つのタブから同時に注文を送ります。"
+        ))
+        history = self.setup_command("history")
+        self.assertEqual(history.count("## "), 2)
+        self.assertIn("DB側", history)
+        chart = self.chart_path().read_text(encoding="utf-8")
+        ElementTree.fromstring(chart)
+        for label in ("実装済み", "現在地", "同時に", "次の一手"):
+            self.assertIn(label, chart)
+
+        # Asking for a map should not change the work it describes.
+        self.task("Skill", {"skill": "where"})
+        self.task("Bash", {"command": self.where()[1]})
+        self.assertFalse(self.stop("進捗です。"))
+        self.assertEqual(history, self.setup_command("history"))
+
+    def test_failure_and_interruption(self):
+        self.task("Bash")
+        self.assertEqual(self.stop("実装しました。")["decision"], "block")
+        self.assertFalse(self.stop("報告を追加できません。", again=True))
+        self.assertIn("要点の記載なし", self.setup_command("status"))
+        for event in ("Interrupt", "SessionEnd", "StopFailure"):
+            self.task("Write")
+            self.assertFalse(self.fire(event))
+            self.assertIn("未確認", self.setup_command("status"))
+        self.task("Write")
+        self.assertFalse(self.stop('{"ok":true}'))
+        self.fire("PostToolUseFailure", tool_name="Bash", error="private_err")
+        self.assertIn("コマンド失敗", self.setup_command("status"))
+
+    def test_omits_raw_arguments_results_and_sensitive_text(self):
+        self.task("Read", {"file_path": "private_filename"}, reply="private_response")
+        self.task("Bash", {"command": "echo test_argument", "description": "private_label"})
+        self.assertFalse(self.stop("**注文テスト｜完了** password=TEST_ONLY のログを修正しました。"))
+        self.chart_path()
+        content = "".join(
+            p.read_text(encoding="utf-8") for p in self.logs.rglob("*") if p.is_file()
+        )
+        for value in ("private_filename", "private_response", "test_argument", "private_label", "TEST_ONLY"):
+            self.assertNotIn(value, content)
+
+    def test_parallel_events_and_long_labels(self):
+        with ThreadPoolExecutor(6) as pool:
+            list(pool.map(lambda i: self.task("Read", uid=str(i)), range(18)))
+        self.assertIn("参照18回", self.setup_command("status"))
+        self.stop("**注文テスト｜完了** 重複時の最初の注文番号を確認しました。")
+        self.assertNotIn("次の一手", self.chart_path().read_text(encoding="utf-8"))
+        self.task("Write")
+        self.assertFalse(self.stop(
+            "**" + "仮" * 63 + "｜" + "検" * 17 + "** " + "長" * 200 +
+            "\n**未確認** " + "状" * 160 + "\n**次** " + "次" * 160
+        ))
+        ElementTree.parse(self.chart_path())
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1].endswith(".py"):
+        SETUP = Path(sys.argv.pop(1)).resolve(strict=True)
+    unittest.main(verbosity=2)
