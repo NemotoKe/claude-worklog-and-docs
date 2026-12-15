@@ -66,12 +66,10 @@ flowchart TD
 
 導入時にファイルをコピーします。リポジトリを更新する場合は、変更前に `uninstall` を実行し、更新後に `install` と `check` を実行します。内容が異なる同名ファイルは上書きしません。
 
-### テストと単体版の作成
+## テスト
+
+一時フォルダでClaude Codeのイベントを再現し、導入・記録・解除を確認します。
 
 ```bash
 python3 tests/smoke.py
-python3 scripts/build.py
-python3 tests/smoke.py dist/claude_setup.py
 ```
-
-テストは一時フォルダでClaude Codeのイベントを再現します。生成した `dist/claude_setup.py` は1ファイルで持ち運べます。

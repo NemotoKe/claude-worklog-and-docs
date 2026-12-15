@@ -1,6 +1,5 @@
 __pycache__/
 *.py[cod]
-/dist/
 /.venv/
 .env
 .DS_Store

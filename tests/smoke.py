@@ -208,6 +208,4 @@ class WorklogTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1].endswith(".py"):
-        SETUP = Path(sys.argv.pop(1)).resolve(strict=True)
     unittest.main(verbosity=2)

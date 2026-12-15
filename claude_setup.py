@@ -31,7 +31,6 @@ RUNTIME=ROOT/"hooks"/"claude_work.py"
 # Only these hooks are added. A failure never grants tool permissions.
 EVENTS=("SessionStart","PostToolUse","PostToolUseFailure","Stop","StopFailure","Interrupt","SessionEnd")
 
-# BEGIN PROJECT FILES
 SOURCE = Path(__file__).resolve().parent
 FILE_PATHS = (
     "skills/write-docs/SKILL.md",
@@ -45,7 +44,6 @@ FILE_PATHS = (
     "hooks/claude_work.py",
 )
 FILES = {name: (SOURCE / name).read_text(encoding="utf-8") for name in FILE_PATHS}
-# END PROJECT FILES
 
 
 def fail(message):
