@@ -119,6 +119,8 @@ def summary(text):
 def tally(counts):
     return "、".join(k+str(v)+"回" for k,v in sorted(counts.items()))
 def record(folder, row):
+    # A formatted Stop can be the first event, before any tool created this folder.
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     parts = [f"## {row['at']}　{row['goal']} ／ {row['stage']}", "", row["result"]]
     for label,field in (("判断","decision"),("未確認","open"),("次","next"),("操作","activity")):
         if row.get(field):
@@ -218,7 +220,7 @@ def tool_event(folder,data,obj,event):
     if tool=="Bash":
         try:
             parts=shlex.split(args.get("command",""))
-            if len(parts) in (4,6) and parts[1]=="-I" and parts[3] in ("map","status","history") and Path(parts[2]).resolve()==Path(__file__).resolve():
+            if len(parts) in (4,6) and parts[1]=="-I" and parts[3] in ("map","status","history","html") and Path(parts[2]).resolve()==Path(__file__).resolve():
                 return
         except (ValueError,TypeError,OSError):
             pass
@@ -421,6 +423,116 @@ def visualize(data,other=False):
             f'<rect width="100%" height="100%" fill="#f8fbfc"/>'
             '<g font-family="Hiragino Sans, Yu Gothic, Meiryo, Noto Sans CJK JP, sans-serif">'+
             "".join(pieces)+"</g></svg>\n")
+
+
+def history_html(here):
+    """Render plain text from this session only. Never interpret saved Markdown as HTML."""
+    try:
+        text = (here / "HISTORY.md").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return '<p class="muted">まだ作業報告はありません。</p>'
+    except (OSError, UnicodeError):
+        return '<p class="muted">履歴を読み込めませんでした。</p>'
+    entries = []
+    for block in re.split(r"(?m)^## ", text)[1:]:
+        title, _, body = block.partition("\n")
+        stamp, _, name = title.partition("　")
+        lines = "".join(
+            f"<p>{html.escape(line.removeprefix('- '))}</p>"
+            for line in body.splitlines() if line.strip()
+        )
+        entries.append(
+            f'<details><summary><time>{html.escape(stamp[:16].replace("T", " "))}</time>'
+            f'<b>{html.escape(name)}</b></summary><div class="entry">{lines}</div></details>'
+        )
+    return "".join(reversed(entries)) or '<p class="muted">まだ作業報告はありません。</p>'
+
+
+def render_page(data, here, other):
+    from string import Template
+
+    esc = html.escape
+    row = view(data)
+    previous = data.get("trail", [])
+    if not data.get("run"):
+        previous = previous[:-1]
+    previous = [item for item in previous if item["goal"] == row["goal"]]
+    steps, reasons = [], []
+    for item in previous + [row]:
+        current = item is row
+        for milestone in item.get("milestones", []):
+            if milestone != item["result"]:
+                steps.append(f'<li><small>終了した工程</small><p>{esc(milestone)}</p></li>')
+        stage = esc(item["stage"])
+        clock = esc(item["at"][11:16])
+        if item.get("decision"):
+            reasons.append(f'<p><strong>{clock}　{stage}</strong>{esc(item["decision"])}</p>')
+        marker = '<span>現在地</span>' if current else ''
+        detail = '' if current else f'<p>{esc(item["result"])}</p>'
+        attr = ' aria-current="step"' if current else ''
+        steps.append(
+            f'<li{attr}><div class="phase"><b>{stage}</b>{marker}<time>{clock}</time></div>{detail}</li>'
+        )
+    decisions = ""
+    if reasons:
+        decisions = '<section class="decisions"><h2>判断と理由</h2>' + "".join(reasons) + "</section>"
+
+    def note(field, style, label):
+        if not row.get(field):
+            return ""
+        return f'<div class="{style}"><h3>{label}</h3><p>{esc(row[field])}</p></div>'
+
+    template = BASE.parent / "skills" / "where" / "page.html"
+    return Template(template.read_text(encoding="utf-8")).substitute(
+        source="前回の作業記録" if other else "作業の現在地",
+        stamp=esc(row["at"][:16].replace("T", " ")), goal=esc(row["goal"]),
+        stage=esc(row["stage"]), result=esc(row["result"]),
+        pending=note("open", "flag", "未確認"), action=note("next", "next", "次の一手"),
+        timeline="".join(steps), decisions=decisions, history=history_html(here),
+    )
+
+
+def open_page(path):
+    """Use the desktop's default application without a shell or a local server."""
+    import shutil
+    import subprocess
+
+    if os.environ.get("CLAUDE_WORKLOG_NO_OPEN") == "1":
+        return False
+    try:
+        if sys.platform == "darwin":
+            cmd = ["/usr/bin/open", str(path)]
+        elif os.environ.get("WSL_DISTRO_NAME") or "microsoft" in os.uname().release.lower():
+            if shutil.which("wslview"):
+                cmd = ["wslview", str(path)]
+            else:
+                windows = subprocess.check_output(
+                    ["wslpath", "-w", str(path)], text=True, timeout=3, stderr=subprocess.DEVNULL
+                ).strip()
+                cmd = ["explorer.exe", windows]
+        elif os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+            cmd = ["xdg-open", str(path)]
+        else:
+            return False
+        return subprocess.run(
+            cmd, timeout=5, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode == 0
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return False
+
+
+def save_view(here, suffix, content):
+    target = here / ("where." + suffix)
+    try:
+        put(target, content)
+    except OSError:
+        # The sandbox may allow reading the worklog but only permit writes in TMPDIR.
+        target = Path(tempfile.gettempdir()) / f"where-{here.parent.name}-{here.name}.{suffix}"
+        put(target, content)
+    return target
+
+
 def display(mode,session):
     pr=project(os.getcwd())
     sid=key(session) if session else ""
@@ -444,22 +556,31 @@ def display(mode,session):
             target=here/"HISTORY.md"
             print(target.read_text(encoding="utf-8") if target.exists() else "完了した作業の記録はまだありません。")
             return
-        print(format_state(row))
-        if mode=="map":
-            chart=here/"where.svg"
-            svg=visualize(data,other)
-            try:
-                put(chart,svg)
-            except OSError:
-                # worklog is read-only (e.g. Bash sandbox): write the chart to a temp dir instead.
-                chart=Path(tempfile.gettempdir())/f"where-{here.parent.name}-{here.name}.svg"
-                put(chart,svg)
-            print("\n図のパス",chart)
-        print("記録の場所",here)
+        if mode != "html":
+            print(format_state(row))
+            if mode=="map":
+                chart = save_view(here, "svg", visualize(data, other))
+                print("\n図のパス", chart)
+            print("記録の場所", here)
+            return
+        print(f"{row['goal']} ｜ {row['stage']}　{row['result']}")
+        if row.get("next"):
+            print("次　" + row["next"])
+        try:
+            page = save_view(here, "html", render_page(data, here, other))
+        except OSError as error:
+            print("HTMLを生成できませんでした。", type(error).__name__)
+            return
+    # Release the shared lock before waiting for the desktop application.
+    if not open_page(page):
+        print("ブラウザで次のファイルを開いてください。")
+    print("HTMLのパス", page)
+
+
 def main():
     os.umask(0o077)
     p=argparse.ArgumentParser()
-    p.add_argument("mode",choices=("hook","map","status","history"))
+    p.add_argument("mode",choices=("hook","map","status","history","html"))
     p.add_argument("--session",default="")
     args=p.parse_args()
     if args.mode=="hook":

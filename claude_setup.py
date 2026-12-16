@@ -2,6 +2,7 @@
 """Claude Code 用の文書執筆・作業記録・現在地マップ。Python 3.9+、macOS / WSL / Linux。
 python3 claude_setup.py install      既存設定を退避し、個人用の設定に追加
 python3 claude_setup.py check        ファイルと登録状況を点検
+python3 claude_setup.py html         現在地のHTMLを生成して開く
 python3 claude_setup.py map          作業ディレクトリから現在地の図を出力
 python3 claude_setup.py status       現在地を表示
 python3 claude_setup.py history      最新セッションの作業履歴を表示
@@ -40,6 +41,7 @@ FILE_PATHS = (
     "skills/write-docs/references/report.md",
     "skills/write-docs/references/rewrite.md",
     "skills/where/SKILL.md",
+    "skills/where/page.html",
     "rules/claude-work-replies.md",
     "hooks/claude_work.py",
 )
@@ -210,14 +212,14 @@ def configure(mode):
 def main():
     os.umask(0o077)
     parser=argparse.ArgumentParser(description="Claude Code用の文書執筆と作業記録。指定しない場合は何も変更しません。")
-    parser.add_argument("mode",choices=("install","uninstall","check","status","history","map"),nargs="?")
+    parser.add_argument("mode",choices=("install","uninstall","check","status","history","map","html"),nargs="?")
     args=parser.parse_args()
     if not args.mode:
         parser.print_help()
         return
     if sys.version_info<(3,9):
         fail("Python 3.9 以上が必要です。")
-    if args.mode in ("map","status","history"):
+    if args.mode in ("map","status","history","html"):
         if not RUNTIME.is_file() or RUNTIME.read_bytes()!=FILES["hooks/claude_work.py"].encode():
             fail("作業記録用ファイルが未導入または変更済みです。")
         raise SystemExit(subprocess.call([sys.executable,"-I",str(RUNTIME),args.mode]))

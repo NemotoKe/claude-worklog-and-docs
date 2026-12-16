@@ -29,7 +29,7 @@ class WorklogTest(unittest.TestCase):
         for directory in (self.project / ".git", self.project / "src", self.other / ".git"):
             directory.mkdir(parents=True)
 
-        self.env = dict(os.environ, CLAUDE_CONFIG_DIR=str(self.conf))
+        self.env = dict(os.environ, CLAUDE_CONFIG_DIR=str(self.conf), CLAUDE_WORKLOG_NO_OPEN="1")
         self.env.pop("CLAUDE_PROJECT_DIR", None)
         self.env.pop("CLAUDE_SESSION_ID", None)
         self.env.pop("CLAUDE_SKILL_DIR", None)
@@ -87,7 +87,56 @@ class WorklogTest(unittest.TestCase):
         return self.execute(command), command
 
     def chart_path(self):
-        return Path(re.search(r"図のパス (.*)", self.where()[0])[1])
+        return Path(re.search(r"図のパス (.*)", self.setup_command("map"))[1])
+
+    def page_path(self, session="alpha"):
+        return Path(re.search(r"HTMLのパス (.*)", self.where(session)[0])[1])
+
+    def test_first_report_without_tools(self):
+        self.stop(f"**{GOAL}｜完了** 設計の確認が終わりました。")
+        self.assertIn("設計の確認", self.page_path().read_text(encoding="utf-8"))
+
+    def test_local_html_and_plain_terminal(self):
+        self.task("Read")
+        self.stop(f"**{GOAL}｜調査中** 原因を特定しました。\n**判断** DB側で対処します。\n**次** 修正します。")
+        self.task("Edit")
+        self.stop(f"**{GOAL}｜検証中** 修正しました。\n**未確認** 同時送信\n**次** 2タブで試します。")
+        history = next(self.logs.rglob("HISTORY.md"))
+        with history.open("a", encoding="utf-8") as stream:
+            stream.write("<script>alert(1)</script>\n")
+        output = self.where()[0]
+        self.assertNotIn("**", output)
+        self.assertNotIn("DB側", output)
+        self.assertIn("2タブ", output)
+        page = self.page_path()
+        self.assertEqual(page, history.parent / "where.html")
+        self.assertIn(str(page), self.setup_command("html"))
+        body = page.read_text(encoding="utf-8")
+        self.assertEqual(body.count("<details>"), 2)
+        self.assertNotIn("<script", body)
+        for value in ("&lt;script&gt;", "DB側", "未確認", "同時送信", "2タブ", "調査中", "検証中"):
+            self.assertIn(value, body)
+        self.assertIn("前回の作業記録", self.page_path("new").read_text(encoding="utf-8"))
+        self.task("Write")
+        self.stop(f"**{GOAL}｜完了** 試験が完了しました。")
+        self.assertNotIn("次の一手", self.page_path().read_text(encoding="utf-8"))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux desktop launcher")
+    def test_open_and_fallback(self):
+        self.task("Read")
+        self.stop(f"**{GOAL}｜完了** 確認しました。")
+        self.env.pop("CLAUDE_WORKLOG_NO_OPEN")
+        self.env.pop("WSL_DISTRO_NAME", None)
+        if "microsoft" in os.uname().release.lower():
+            self.skipTest("WSL uses the Windows launcher")
+        self.env.update(PATH=str(self.project) + os.pathsep + os.environ["PATH"], DISPLAY=":99")
+        launcher = self.project / "xdg-open"
+        launcher.write_text('#!/bin/sh\necho "$1" > opened\n', encoding="utf-8")
+        launcher.chmod(0o700)
+        page = self.page_path()
+        self.assertEqual((self.project / "opened").read_text().strip(), str(page))
+        launcher.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        self.assertIn("ブラウザで", self.where()[0])
 
     def test_read_only_worklog(self):
         self.task("Edit")
@@ -116,6 +165,10 @@ class WorklogTest(unittest.TestCase):
         self.assertEqual(fallback, temp / f"where-{project.name}-{session.name}.svg")
         self.assertEqual(fallback.read_bytes(), expected)
         self.assertEqual(fallback.stat().st_mode & 0o077, 0)
+        page = self.page_path()
+        self.assertEqual(page, fallback.with_suffix(".html"))
+        self.assertIn(GOAL, page.read_text(encoding="utf-8"))
+        self.assertEqual(page.stat().st_mode & 0o077, 0)
         self.assertEqual(before, {p: p.read_bytes() for p in self.logs.rglob("*") if p.is_file()})
 
     def test_missing_lock_is_not_created_by_readers(self):

@@ -13,7 +13,7 @@ flowchart TD
     B -->|状況を確認する| H["/where"]
     H --> I["保存済みの記録を読み取る"]
     G --> I
-    I --> J["現在地の図と次の一手"]
+    I --> J["ローカルHTMLに現在地と次の一手を表示"]
 ```
 
 ## 個人用の設定に追加する
@@ -58,7 +58,9 @@ GitHubなどのMermaid対応プレビューで表示できます。図を転用�
 
 ## /where で未確認の範囲を確認する
 
-`/where` は保存済みの作業記録から、ブラウザで開ける `where.svg` を生成します。[SVGの表示例](where-example.svg)を開くと、架空の注文処理の履歴を確認できます。以下は同じ内容を文書で使う場合のMermaid図です。
+`/where` は、作業の現在地と次の一手をまとめた `where.html` をブラウザで開きます。`/where full` でも同じ画面が開きます。各履歴をクリックすると、その時点での判断や未確認事項を確認できます。ページは生成時点の内容です。最新の記録を見るには、もう一度実行してください。
+
+以下は、同じ内容を技術文書に載せる場合の架空例です。
 
 ```mermaid
 flowchart TD
@@ -74,7 +76,7 @@ flowchart TD
 ## 何をどこに記録するか
 
 - 通常の保存先は `~/.claude/worklog/` です。作業場所と会話ごとに別のフォルダを使います。設定に `CLAUDE_CONFIG_DIR` があれば、その配下に保存します。
-- `STATUS.md` は現在地、`HISTORY.md` は経過、`state.json` は直近の記録と操作の集計です。図と次回の会話で使う情報は `state.json` から読みます。Markdownの手編集は図に反映されません。
+- `STATUS.md` は現在地、`HISTORY.md` は経過、`state.json` は直近の記録と操作の集計です。現在地と直近の流れには `state.json`、HTML下部の折りたたみ一覧には同じ会話の `HISTORY.md` を使います。HTMLにも作業内容が含まれるので、共有時は内容を確認してください。
 - 主なツール実行後に操作の種類と回数を更新し、作業報告の要点や工程名を記録します。入力文、コマンドや実行結果の全文は収集しません。要点や工程名には機密情報を含めないでください。
 - 作業を伴う返信で要点が不足したときは、一度だけ補足を促します。補えないときは操作と未確認の旨を保存します。短い質問や形式指定のある出力では補足を省く場合があります。フック無効時や強制終了時には保存を保証できません。
 
@@ -85,18 +87,15 @@ flowchart TD
 ```bash
 python3 ~/claude-worklog-and-docs/claude_setup.py status
 python3 ~/claude-worklog-and-docs/claude_setup.py history
+python3 ~/claude-worklog-and-docs/claude_setup.py html
 python3 ~/claude-worklog-and-docs/claude_setup.py map
 ```
 
-上から順に、直近の会話の現在地、履歴、図の保存先を表示します。
+上から順に、現在地の表示、履歴の表示、HTMLの生成と起動、[SVG](where-example.svg)の生成を行います。
 
-サンドボックスで作業ログが読み取り専用でも、保存済みの現在地と履歴を参照できます。`/where` と `map` は通常の保存先に書き込めない場合、一時フォルダに `where-<プロジェクトID>-<セッションID>.svg` を生成します。図の生成には一時フォルダへの書き込み権限が必要です。新しい作業の記録には引き続きログへの書き込み権限が必要です。
-
-図を開くときは、次の例のパス全体を表示された絶対パスに置き換えます。
-
-- macOS では `open "/表示されたパス/where.svg"` を実行します。
-- WSL では `explorer.exe "$(wslpath -w '/表示されたパス/where.svg')"` を実行します。
-- Linux のデスクトップ環境では `xdg-open "/表示されたパス/where.svg"` を実行します。
+- macOSでは `open`、WSLでは `wslview` または `wslpath` と `explorer.exe`、Linuxのデスクトップ環境では `xdg-open` を使います。起動できない場合は、表示された絶対パスをブラウザで開いてください。
+- ファイルの保存だけを行う場合は、Claude Codeや上記のコマンドを起動する前に `export CLAUDE_WORKLOG_NO_OPEN=1` を実行します。解除は `unset CLAUDE_WORKLOG_NO_OPEN` です。
+- サンドボックスで作業ログが読み取り専用の場合、通常の保存先に書けないHTMLやSVGを一時フォルダに保存します。表示用ファイルを保存できる場所と、ログの読み取り権限が必要です。新しい記録の追加にはログの書き込み権限も必要です。
 
 ## 設定を点検・解除する
 
