@@ -66,6 +66,19 @@ def locked(directory):
     with (directory/".lock").open("a") as fp:
         fcntl.flock(fp,fcntl.LOCK_EX)
         yield
+@contextmanager
+def read_locked(directory):
+    try:
+        fp = (directory/".lock").open("r")
+    except OSError:
+        yield
+        return
+    with fp:
+        try:
+            fcntl.flock(fp,fcntl.LOCK_SH)
+        except OSError:
+            pass
+        yield
 def load(path):
     return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
 def latest(folder, sid):
@@ -414,7 +427,7 @@ def display(mode,session):
     if not pr.is_dir():
         print("この作業場所にはまだ記録がありません。")
         return
-    with locked(pr):
+    with read_locked(pr):
         path,other=latest(pr,sid)
         if not path:
             print("この作業場所にはまだ記録がありません。")
@@ -434,7 +447,13 @@ def display(mode,session):
         print(format_state(row))
         if mode=="map":
             chart=here/"where.svg"
-            put(chart,visualize(data,other))
+            svg=visualize(data,other)
+            try:
+                put(chart,svg)
+            except OSError:
+                # worklog is read-only (e.g. Bash sandbox): write the chart to a temp dir instead.
+                chart=Path(tempfile.gettempdir())/f"where-{here.parent.name}-{here.name}.svg"
+                put(chart,svg)
             print("\n図のパス",chart)
         print("記録の場所",here)
 def main():

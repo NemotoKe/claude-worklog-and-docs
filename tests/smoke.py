@@ -89,6 +89,47 @@ class WorklogTest(unittest.TestCase):
     def chart_path(self):
         return Path(re.search(r"図のパス (.*)", self.where()[0])[1])
 
+    def test_read_only_worklog(self):
+        self.task("Edit")
+        self.stop(f"**{GOAL}｜完了** 登録件数を確認しました。")
+        state = next(self.logs.rglob("state.json"))
+        session = state.parent
+        project = session.parent
+        lock = project / ".lock"
+        temp = self.project / "tmp"
+        temp.mkdir()
+        self.env["TMPDIR"] = str(temp)
+        chart = self.chart_path()
+        self.assertEqual(chart, session / "where.svg")
+        expected = chart.read_bytes()
+        chart.unlink()
+        before = {p: p.read_bytes() for p in self.logs.rglob("*") if p.is_file()}
+        for path in (lock, session, project):
+            self.addCleanup(path.chmod, path.stat().st_mode & 0o777)
+            path.chmod(0o555 if path.is_dir() else 0o444)
+        if os.access(session, os.W_OK):
+            self.skipTest("Current user can bypass read-only directory permissions")
+
+        self.assertIn(GOAL, self.setup_command("status"))
+        self.assertIn(GOAL, self.setup_command("history"))
+        fallback = self.chart_path()
+        self.assertEqual(fallback, temp / f"where-{project.name}-{session.name}.svg")
+        self.assertEqual(fallback.read_bytes(), expected)
+        self.assertEqual(fallback.stat().st_mode & 0o077, 0)
+        self.assertEqual(before, {p: p.read_bytes() for p in self.logs.rglob("*") if p.is_file()})
+
+    def test_missing_lock_is_not_created_by_readers(self):
+        self.task("Read")
+        self.stop(f"**{GOAL}｜完了** 登録件数を確認しました。")
+        lock = next(self.logs.rglob(".lock"))
+        lock.unlink()
+        self.assertIn(GOAL, self.setup_command("status"))
+        self.assertIn(GOAL, self.setup_command("history"))
+        self.assertTrue(self.chart_path().is_file())
+        self.assertFalse(lock.exists())
+        self.task("Edit")
+        self.assertTrue(lock.is_file())
+
     def test_setup_preserves_existing_settings_and_edits(self):
         self.setup_command("check")
         installed = self.config.read_bytes()
