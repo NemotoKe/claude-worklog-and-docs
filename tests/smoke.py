@@ -249,6 +249,20 @@ class WorklogTest(unittest.TestCase):
         self.task("Edit")
         self.assertTrue(lock.is_file())
 
+    def test_write_docs_references(self):
+        source = ROOT / "skills" / "write-docs"
+        installed = self.conf / "skills" / "write-docs"
+        instructions = (installed / "SKILL.md").read_text(encoding="utf-8")
+        links = set(re.findall(r"\]\((references/[^)#]+\.md)(?:#[^)]*)?\)", instructions))
+        references = {p.relative_to(source).as_posix() for p in (source / "references").glob("*.md")}
+        self.assertTrue(links)
+        self.assertEqual(links, references)
+        for path in links | {"SKILL.md"}:
+            with self.subTest(path=path):
+                self.assertEqual((installed / path).read_bytes(), (source / path).read_bytes())
+        self.setup_command("uninstall")
+        self.assertFalse(installed.exists())
+
     def test_setup_preserves_existing_settings_and_edits(self):
         self.setup_command("check")
         installed = self.config.read_bytes()

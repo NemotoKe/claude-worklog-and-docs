@@ -6,7 +6,7 @@ Claude Codeで作業の経緯を記録し、途中からでも「どこまで確
 | --- | --- |
 | 普段どおりに依頼する | 返信は結果から始め、工程と操作を自動記録する |
 | `/where` | 現在地、次の一手、判断理由、作業履歴をローカルHTMLで確認する |
-| `/write-docs` | 設計書、手順書、調査報告などを、図入りのMarkdownで作成・改訂する |
+| `/write-docs` | 仕様書、PR説明、調査報告などを、図入りのMarkdownで作成・改訂・レビューする |
 
 ## インストール
 
@@ -35,6 +35,8 @@ Claude Codeで `/where` または `/where full` と入力すると、保存済�
 
 ## 文書を書く
 
+`/write-docs` は、読者が何を判断できればよいかを文書ごとに決めます。全体像と個別の分岐は図で、境界値や検証結果は表で示し、本文で理由や注意点を補います。指定の書式があれば、そのまま使えます。
+
 ```text
 /write-docs 経費申請の手順を expense.md にまとめて。
 承認者が未設定ならエラーを表示する。
@@ -50,7 +52,7 @@ flowchart TD
     D -->|5万円以上| F["部長の決裁待ち"]
 ```
 
-[5万円ちょうどのケースを含む確認表を見る](docs/guide.md#経費の金額で決裁者が変わる)
+[決裁者の分岐図、5万円ちょうどの確認表、差し戻し後の状態遷移図を見る](docs/guide.md#経費の金額で決裁者が変わる)
 
 ## 保存と解除
 
@@ -68,7 +70,7 @@ flowchart TD
 | 返信の長さ、構成、タスク更新時の記録 | [返信ルール](rules/claude-work-replies.md) |
 | 何をいつ記録するか、表示する内容 | [記録用フック](hooks/claude_work.py) |
 | 現在地をどう伝えるか | [返信の指示](skills/where/SKILL.md) と [HTMLのレイアウト](skills/where/page.html) |
-| 文書の構成と図の選び方 | [write-docs](skills/write-docs/SKILL.md) と [文書別の指示](skills/write-docs/references/) |
+| 読者に何を伝えるか、どの図を使うか | [write-docs](skills/write-docs/SKILL.md) と [文書別の受け入れ条件](skills/write-docs/references/) |
 
 導入時にファイルをコピーします。リポジトリを更新する場合は、変更前に `uninstall` を実行し、更新後に `install` と `check` を実行します。内容が異なる同名ファイルは上書きしません。
 
