@@ -18,7 +18,8 @@ from pathlib import Path
 BASE = Path(__file__).resolve().parent.parent / "worklog"
 HEAD = re.compile(r"^\*\*([^*|｜\n]{1,64})[｜|]([^*|｜\n]{1,18})\*\*\s*[：:]?\s*(.{2,})$")
 FIELDS = {"判断": "decision", "未確認": "open", "次": "next"}
-GUIDE = ("返信に記録用の定型行を付けない。TaskUpdateでmetadataが使える場合は、"
+GUIDE = ("作業の回答では、何をどう変えたか、または何が分かったかを具体的に書く。検証した範囲と残る問題も短く示す。"
+         "記録用の定型行は付けない。TaskUpdateでmetadataが使える場合は、"
          "工程の更新時にmetadata.worklogへgoal, stage, resultと必要なdecision, open, nextを記録する。"
          "機密情報は含めない。")
 HIDE = re.compile(r"(?i)(?:https?://|www\.|\bBearer\b|(?:api[_ -]?key|password|passwd|secret|token|cookie|authorization|credentials?|パスワード|トークン|秘密鍵|暗証番号|認証情報)\s*[=:：]|gh[pousr]_|github_pat_|sk-[a-z0-9_-]{8,}|AKIA[A-Z\d]{12}|-----BEGIN |[\w.+-]+@[\w.-]+\.\w+|[A-Za-z0-9+/=_-]{35,}|(?:\d[ -]?){10,})")
@@ -125,7 +126,7 @@ def task_report(args, run):
     report = metadata.get("worklog") if isinstance(metadata, dict) else None
     if not isinstance(report, dict):
         return None
-    goal = clean(report.get("goal"), 64) or run.get("goal")
+    goal = clean(report.get("goal"), 64) or task_title(run)
     stage = clean(report.get("stage"), 18)
     result = clean(report.get("result"))
     if not (goal and stage and result):
@@ -140,8 +141,137 @@ def task_report(args, run):
     return row
 
 
+def minimal():
+    return os.environ.get("CLAUDE_WORKLOG_MINIMAL") == "1"
+
+
+# Only local, short work statements. Do not read a transcript or save the prompt.
+PRIVATE = re.compile(
+    r"(?i)password|passwd|api[_ -]?key|token|secret|cookie|credentials?|authorization|"
+    r"パスワード|トークン|秘密鍵|暗証番号|認証情報|個人情報|機密|メールアドレス|"
+    r"[/\\<>|{}$@=]|(?:^|\s)--[a-z]|(?:\d{1,3}\.){3}\d{1,3}"
+)
+WORK = re.compile(
+    r"変更|修正|追加|削除|更新|作成|実装|解消|対応|設定|反映|置換|移行|導入|整理|統一|"
+    r"確認|検証|テスト|試験|成功|失敗|通過|通りま|通った|再現|原因|判明|発生|エラー|"
+    r"分かった|わかった|直し|直った|変え|取り除|見つか|見つけ|切り替え|防ぎ|防げ|残って|"
+    r"完了|保存|登録|動作|生成|出力|表示|実行|調査|差分|ビルド|デプロイ|コミット|対策|結論|"
+    r"\bCI|[0-9]+件|"
+    r"\b(?:added|changed|fixed|updated|removed|created|implemented|verified|found|passed|failed)\b", re.I
+)
+GENERIC = re.compile(r"(?:作業を)?(?:修正|実装|対応|完了|変更|更新|確認|作成|反映|調査|了解|承知)(?:し|でき)?(?:ました|です|中です)?[。！!]?")
+VERIFICATION = re.compile(r"テスト|試験|検証|成功|失敗|通過|再現|エラー|\bCI|[0-9]+件|passed|failed", re.I)
+
+
+def work_sentences(text):
+    fence = ""
+    for line in text[:12000].splitlines():
+        if line.startswith(("    ", "\t")):
+            continue
+        line = line.strip()
+        if line.startswith(("```", "~~~")):
+            fence = "" if line[:3] == fence else (fence or line[:3])
+            continue
+        if fence or not line or line.startswith(("#", ">", "|", "!")):
+            continue
+        line = re.sub(r"^(?:[-+*]|\d+[.)])\s+", "", line).replace("**", "")
+        # Discard destinations first, including local paths in Markdown links.
+        line = re.sub(r"\[([^\]\n]{1,100})\]\([^)\n]*\)", r"\1", line)
+        for part in re.split(r"(?<=[。！？])|(?<=\.)\s+", line):
+            part = part.strip()
+            if not 4 <= len(part) <= 140 or HIDE.search(part):
+                continue
+            # Keep test counts next to inline commands, but never the commands.
+            if part.count("`") % 2:
+                continue
+            if any(re.search(r"\s", code) for code in part.split("`")[1::2]):
+                part = re.sub(r"`[^`]*`", "", part).strip()
+                if not VERIFICATION.search(part):
+                    continue
+            # Allow ratios such as "11/12 件", but not paths.
+            if PRIVATE.search(re.sub(r"(?<=\d)/(?=\d)", "／", part)):
+                continue
+            sentence = clean(part, 140)
+            if sentence and not GENERIC.fullmatch(sentence):
+                yield sentence
+
+
+def extract_report(text):
+    """Pick at most two findings and one explicit statement per optional field."""
+    report, findings = {}, []
+    for sentence in work_sentences(text):
+        step = re.match(r"(?:次(?:は|に|の一手|の手順|[：:　 ])|続いて|残りは|Next\b)[:：、　 ]*(.+)", sentence, re.I)
+        if step:
+            report.setdefault("next", step[1])
+        elif re.search(r"未確認|未検証|未実施|未実行|未対応|未解決|保留|見送り|"
+                       r"(?:確認|実行|検証|テスト|実施)(?:は|が|を)?(?:できてい|してい|できません|できな)|"
+                       r"試せてい|試してい|試せな|not (?:tested|verified|run)|untested", sentence, re.I):
+            report.setdefault("open", sentence)
+        elif re.match(r"判断|採用理由|理由は|方針は|Decision\b", sentence, re.I):
+            report.setdefault("decision", sentence)
+        elif sentence not in findings and WORK.search(sentence):
+            if len(findings) < 2:
+                findings.append(sentence)
+            elif VERIFICATION.search(sentence) and not VERIFICATION.search(findings[1]):
+                findings[1] = sentence
+    if findings:
+        report["result"] = " ".join(findings)
+    return report
+
+
+SOURCE_FILE = re.compile(
+    r"[\w][\w.-]{0,62}\.(?:java|kt|js|jsx|ts|tsx|vue|css|html|xml|sql|py|rb|rs|go|"
+    r"c|cpp|h|cs|swift|php|sh|md|txt|json|toml|ya?ml|gradle|ipynb)", re.I
+)
+COMMANDS = (
+    (r"(?:python[0-9.]*\s+-m\s+|uv run )?pytest\b", "pytest"),
+    (r"python[0-9.]*\s+-m\s+unittest\b", "unittest"),
+    (r"(?:\./)?(?:mvnw?|gradlew?)\s+(?:clean\s+)?(?:test|check|verify)\b", "Javaのテスト・検証"),
+    (r"(?:npm|pnpm|yarn)\s+(?:run\s+)?test\b|go test\b|cargo test\b", "テスト"),
+    (r"(?:npm|pnpm|yarn)\s+(?:run\s+)?build\b|(?:\./)?gradlew? build\b", "ビルド"),
+    (r"git (?:diff|status)\b", "Gitの変更確認"),
+)
+
+
+def note_operation(run, tool, args, failed):
+    """Keep bounded, distinct evidence. Never persist paths, command lines or tool output."""
+    if minimal():
+        return
+    if tool in ("Edit", "MultiEdit", "Write", "NotebookEdit", "Read"):
+        path = args.get("file_path") or args.get("notebook_path")
+        name = Path(path).name if isinstance(path, str) else ""
+        if not SOURCE_FILE.fullmatch(name) or HIDE.search(name) or PRIVATE.search(name):
+            return
+        action = name + "の" + NAMES[tool]
+        if tool != "Read" or "target" not in run:
+            run["target"] = name
+    elif tool in ("Bash", "PowerShell"):
+        command = args.get("command")
+        if not isinstance(command,str):
+            return
+        label = next((label for pattern,label in COMMANDS if re.match(pattern,command.strip())), "")
+        if not label:
+            return
+        action = label + "の実行"
+    else:
+        return
+    if failed:
+        action += "に失敗"
+    actions = run.setdefault("actions", [])
+    if action not in actions:
+        actions.append(action)
+        del actions[:-6]
+
+
 def tally(counts):
     return "、".join(k+str(v)+"回" for k,v in sorted(counts.items()))
+
+
+def activity(run):
+    actions = "、".join(run.get("actions", []))
+    return (actions + "　" if actions else "") + tally(run["counts"])
+
+
 def record(folder, row):
     # A formatted Stop can be the first event, before any tool created this folder.
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -156,17 +286,25 @@ def record(folder, row):
         if f.tell()==0:
             f.write("# 作業履歴\n\n")
         f.write("\n".join(parts)+"\n\n")
+def task_title(run):
+    label = run.get("label") or (run.get("done") or [""])[-1]
+    return run.get("goal") or label.removeprefix("計画中　")
+
+
 def view(data):
     last = data.get("last") or {}
     run = data.get("run") or {}
     if not run:
         return last
-    prev = last if last.get("stage")!="完了" else {}
-    label = run.get("label") or run.get("last_op","")
-    row = {"at": run["at"], "goal":run.get("goal") or prev.get("goal") or "作業目的は未記録",
-           "stage":"作業中", "result": label or "操作を記録中です。", "activity":tally(run["counts"]),
-           "open":"この工程の結果はまだ報告されていません。",
-           "next":"進行中の作業結果を確認する。"}
+    label = run.get("label") or (run.get("done") or [""])[-1]
+    goal = task_title(run) or run.get("target")
+    if not goal and last.get("stage") != "完了" and last.get("goal") != "作業目的は未記録":
+        goal = last.get("goal")
+    details = "、".join(run.get("actions", []))
+    row = {"at": run["at"], "goal": goal or "・".join(list(run["counts"])[:3]),
+           "stage":"作業中", "result": details or label or run["last_op"], "activity":tally(run["counts"])}
+    if label and label != row["goal"] and details:
+        row["result"] = label + "　" + details
     if run.get("done"):
         row["milestones"]=run["done"][-3:]
     return row
@@ -186,8 +324,8 @@ def persist(folder,data):
 def finish(folder,data,row):
     run = data.pop("run",{})
     row["at"]=stamp()
-    if run.get("counts"):
-        row["activity"]=tally(run["counts"])
+    if run.get("counts") and "activity" not in row:
+        row["activity"] = activity(run)
     if run.get("done"):
         row["milestones"]=run["done"][-3:]
     record(folder,row)
@@ -264,6 +402,7 @@ def tool_event(folder,data,obj,event):
     counts[name]=counts.get(name,0)+1
     run["at"]=stamp()
     run["last_op"]=op+("に失敗しました。" if failed else "を実行しました。")
+    note_operation(run, tool, args, failed)
     if tool in TASK and not failed:
         if not run.get("tasks") and data.get("tasks"):
             run["tasks"]=data["tasks"].copy()
@@ -299,14 +438,30 @@ def handle(event,obj,proj,sid):
     run=data.get("run") or {}
     if event=="Stop":
         text=obj.get("last_assistant_message") or ""
+        if not isinstance(text, str):
+            text = ""
         row=summary(text)
         if row:
             finish(folder,data,row)
             return
         if not run:
             return
-        if not run.get("substantial") and data.get("last"):
-            simple={"at":stamp(),"goal":"参照","stage":"操作記録","result":tally(run["counts"])+"。作業結果の更新はありません。"}
+        report = {} if minimal() else extract_report(text)
+        if report:
+            row = view(data)
+            row.update(report)
+            label = run.get("label", "").removeprefix("計画中　")
+            stage = "作業結果" if run.get("substantial") else "調査結果"
+            row["stage"] = label if run.get("goal") and label else stage
+            if "result" in report:
+                row["activity"] = activity(run)
+            finish(folder, data, row)
+            return
+        # A generic acknowledgment must not displace a useful checkpoint.
+        last = data.get("last") or {}
+        has_details = task_title(run) or run.get("actions") or any("失敗" in k for k in run["counts"])
+        if last and (not run.get("substantial") or (not has_details and not last.get("operations_only"))):
+            simple={"at":stamp(),"goal":run.get("target") or last["goal"],"stage":"操作記録","result":activity(run)}
             record(folder,simple)
             data.pop("run",None)
             persist(folder,data)
@@ -317,11 +472,8 @@ def handle(event,obj,proj,sid):
     else:
         return
     row=view(data)
-    row.update(stage=why,open="この工程の結果は未確認です。",next="最後の作業と実際の変更・確認結果を照合する。")
-    if run.get("label"):
-        row["result"]="最後の工程　"+run["label"]
-    elif run.get("done"):
-        row["result"]="終了した工程　"+run["done"][-1]
+    row["stage"] = why + "（結果未確認）"
+    row["operations_only"] = True
     finish(folder,data,row)
 def hook():
     obj=json.load(sys.stdin)
@@ -477,13 +629,16 @@ def history_html(here):
     for block in re.split(r"(?m)^## ", text)[1:]:
         title, _, body = block.partition("\n")
         stamp, _, name = title.partition("　")
+        # Keep the finding visible even while the history entry is folded.
+        body = [line for line in body.splitlines() if line.strip()]
+        preview = f'<br><small>{html.escape(body.pop(0))}</small>' if len(body) > 1 else ""
         lines = "".join(
             f"<p>{html.escape(line.removeprefix('- '))}</p>"
-            for line in body.splitlines() if line.strip()
+            for line in body
         )
         entries.append(
             f'<details><summary><time>{html.escape(stamp[:16].replace("T", " "))}</time>'
-            f'<b>{html.escape(name)}</b></summary><div class="entry">{lines}</div></details>'
+            f'<b>{html.escape(name)}{preview}</b></summary><div class="entry">{lines}</div></details>'
         )
     return "".join(reversed(entries)) or '<p class="muted">まだ作業報告はありません。</p>'
 

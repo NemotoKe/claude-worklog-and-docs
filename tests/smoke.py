@@ -33,6 +33,7 @@ class WorklogTest(unittest.TestCase):
         self.env.pop("CLAUDE_PROJECT_DIR", None)
         self.env.pop("CLAUDE_SESSION_ID", None)
         self.env.pop("CLAUDE_SKILL_DIR", None)
+        self.env.pop("CLAUDE_WORKLOG_MINIMAL", None)
         self.conf.mkdir(parents=True)
         self.original_hook = {"hooks": [{"type": "command", "command": "echo ok"}]}
         self.original = {
@@ -377,6 +378,120 @@ class WorklogTest(unittest.TestCase):
         content = "".join(p.read_text(encoding="utf-8") for p in self.logs.rglob("*") if p.is_file())
         for secret in ("private_description", "private_metadata", "unrelated_field", "private_reply", "TEST_ONLY"):
             self.assertNotIn(secret, content)
+
+    def test_work_without_task_metadata_reaches_where_and_resume(self):
+        self.task("Edit", {"file_path": "src/orders/OrderService.java"})
+        self.task("Bash", {"command": "./mvnw test -Dtest=OrderTest"})
+        self.assertFalse(self.stop(
+            "**注文キーに一意制約を追加しました。**\n"
+            "- 連続送信のテストは3件とも成功しました。\n"
+            "- 判断理由は、別タブからの注文も防ぐためです。\n"
+            "- 同時送信は未確認です。次は2タブから同時に送ります。"
+        ))
+        state = json.loads(next(self.logs.rglob("state.json")).read_text())["last"]
+        self.assertIn("一意制約", state["result"])
+        self.assertIn("3件とも成功", state["result"])
+        self.assertIn("別タブ", state["decision"])
+        self.assertIn("同時送信", state["open"])
+        self.assertIn("2タブ", state["next"])
+        self.assertNotEqual(state["stage"], "完了")
+        for source in (self.setup_command("history"), self.setup_command("status"),
+                       str(self.fire("SessionStart", sid="new")), self.page_path().read_text()):
+            for item in ("OrderService.java", "一意制約", "3件とも成功", "別タブ", "同時送信", "2タブ"):
+                self.assertIn(item, source)
+            self.assertNotIn("最後の作業と実際の変更", source)
+        self.assertIn("一意制約", self.where())
+        self.task("Read", {"file_path": "src/orders/OrderRepository.java"})
+        self.stop("原因は注文キーの再発行です。")
+        self.assertIn("注文キーの再発行", self.where())
+        self.assertIn("一意制約", self.page_path().read_text())
+        self.task("Read")
+        self.stop("了解です。")
+        self.assertIn("注文キーの再発行", self.where())
+        self.task("Bash", {"command":"pwd"})
+        self.stop("確認しました。")
+        self.assertIn("注文キーの再発行", self.where())
+        self.assertIn("コマンド1回", self.setup_command("history").split("## ")[-1])
+
+    def test_preserve_specific_task_and_verification_without_a_template(self):
+        self.task("TaskCreate", {"subject": GOAL + "｜重複チェックを追加"}, {"task":{"id":"1"}})
+        self.task("TaskUpdate", {"taskId":"1","status":"in_progress"})
+        self.task("Edit", {"file_path":"src/OrderService.java"})
+        self.stop("注文キーの重複チェックを追加しました。例外処理も整理しました。\n"
+                  "- テストは 11/12 件成功し、1件失敗しました。\n"
+                  "- 本番データではまだ検証していません。")
+        row = json.loads(next(self.logs.rglob("state.json")).read_text())["last"]
+        self.assertEqual(row["goal"], GOAL)
+        self.assertIn("重複チェックを追加", row["result"])
+        self.assertIn("1件失敗", row["result"])
+        self.assertIn("本番データ", row["open"])
+        self.assertNotIn("next", row)
+        self.assertEqual(self.setup_command("history").count("## "), 1)
+        self.assertIn("1件失敗", self.page_path().read_text().split("<summary>")[-1].split("</summary>")[0])
+
+    def test_actual_operations_survive_missing_reply_and_interruption(self):
+        self.task("TaskCreate", {"subject": GOAL + "｜一意制約を追加"}, {"task": {"id":"1"}})
+        self.task("Edit", {"file_path": "/private/workspace/OrderService.java"})
+        self.task("Bash", {"command": "python3 -m pytest tests/private_case.py"})
+        for source in (self.setup_command("status"), self.where()):
+            self.assertIn("OrderService.java", source)
+            self.assertIn("pytest", source)
+        self.fire("Interrupt")
+        self.assertIn("OrderService.java", self.setup_command("history"))
+        self.assertIn("未確認", self.where())
+        self.fire("PostToolUseFailure", tool_name="Edit",
+                  tool_input={"file_path":"src/OrderRepository.java"}, error="private_reason")
+        self.fire("Stop")
+        self.assertIn("OrderRepository.java", self.where())
+        self.assertIn("失敗", self.where())
+        self.assertNotIn("完了", self.where())
+        self.assertNotIn("照合する。", self.setup_command("history"))
+
+    def test_inline_test_command_and_plain_task_title(self):
+        self.stop("雑談なのでこれは記録されないテストです。")
+        self.assertIn("まだ", self.where())
+        self.task("Edit", {"file_path": "src/OrderService.java"})
+        self.stop("対策を入れました。\n検証は `pytest private_command` で12件成功しました。"
+                  "本番環境では試せていません。")
+        history = self.setup_command("history")
+        for item in ("対策", "12件成功", "本番環境"):
+            self.assertIn(item, history)
+        self.assertNotIn("private_command", history)
+        self.task("TaskCreate", {"subject": GOAL}, {"task": {"id": "1"}})
+        self.task("TaskUpdate", {"taskId": "1", "status": "completed", "metadata": {"worklog": {
+            "stage": "検証", "result": "同時送信でも登録は1件でした。"
+        }}})
+        self.stop("テストを追加しました。")
+        self.assertIn(GOAL, self.where())
+        self.assertIn("登録は1件", self.where())
+        self.assertNotIn("テストを追加", self.setup_command("history"))
+        self.assertEqual(self.setup_command("history").count("## "), 2)
+
+    def test_natural_reply_is_bounded_and_filters_sensitive_inputs(self):
+        self.task("Edit", {"file_path": "/private/workspace/OrderService.java"})
+        self.task("Write", {"file_path": "/private/workspace/secrets.json"})
+        self.task("Bash", {"command": "pytest private_arg", "description":"private_desc"})
+        self.stop(
+            "私用メモ private_note\n"
+            "password=private_pw を更新しました。\n"
+            "トークンは private_token に変更しました。\n"
+            "```sh\nprivate_code を追加しました。\n```\n"
+            "https://private_domain.example を確認しました。\n"
+            "/private/path を修正しました。\n"
+            "`curl private_cmd` を実行しました。\n"
+            "注文の保存処理を修正しました。注文テストは全件成功しました。\n"
+            "private_tail に変更しました。"
+        )
+        self.env["CLAUDE_WORKLOG_MINIMAL"] = "1"
+        self.task("Edit", {"file_path": "private_file.py"})
+        self.stop("private_reply を追加しました。")
+        history = self.setup_command("history")
+        self.assertIn("注文の保存処理", history)
+        self.assertIn("注文テスト", history)
+        self.page_path()
+        content = "".join(p.read_text() for p in self.logs.rglob("*") if p.is_file())
+        for value in ("private_", "/private/", "secrets.json"):
+            self.assertNotIn(value, content)
 
     def test_no_report_never_requires_a_second_reply(self):
         self.task("TaskCreate", {"subject": GOAL + "｜検証"}, {"task": {"id": "1"}})
