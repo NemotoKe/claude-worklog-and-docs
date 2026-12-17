@@ -38,7 +38,10 @@ class WorklogTest(unittest.TestCase):
         self.original = {
             "language": "日本語",
             "permissions": {"allow": ["Read"]},
-            "hooks": {"Stop": [self.original_hook], "SessionStart": [self.original_hook]},
+            "hooks": {
+                "Stop": [self.original_hook], "SessionStart": [self.original_hook],
+                "UserPromptExpansion": [dict(self.original_hook, matcher="^other$")],
+            },
         }
         self.original_bytes = json.dumps(self.original).encode()
         self.config.write_bytes(self.original_bytes)
@@ -78,19 +81,32 @@ class WorklogTest(unittest.TestCase):
             "Stop", last_assistant_message=message, stop_hook_active=again, **kwargs
         )
 
-    def where(self, session="alpha"):
+    def where(self, session="alpha", args=""):
+        event = "UserPromptExpansion"
+        self.assertEqual(self.hooks[event][-1].get("matcher"), "^where$")
+        result = self.fire(
+            event, sid=session, expansion_type="slash_command", command_source="userSettings",
+            command_name="where", command_args=args, prompt=("/where " + args).rstrip(),
+        )
+        self.assertNotIn("decision", result)
+        output = result["hookSpecificOutput"]
+        self.assertEqual(output["hookEventName"], event)
+        self.assertTrue(output["additionalContext"].startswith("[where-result]\n"))
+        return output["additionalContext"]
+
+    def fallback_command(self, session="alpha"):
         skill = self.conf / "skills" / "where"
         text = (skill / "SKILL.md").read_text(encoding="utf-8")
-        command = re.search(r"!`([^`]+)`", text)[1]
+        self.assertNotIn("!`", text)
+        command = re.search(r"`(python3 -I [^`]+)`", text)[1]
         command = command.replace("${CLAUDE_SKILL_DIR}", str(skill))
-        command = command.replace("${CLAUDE_SESSION_ID}", session)
-        return self.execute(command), command
+        return command.replace("${CLAUDE_SESSION_ID}", session)
 
     def chart_path(self):
         return Path(re.search(r"図のパス (.*)", self.setup_command("map"))[1])
 
     def page_path(self, session="alpha"):
-        return Path(re.search(r"HTMLのパス (.*)", self.where(session)[0])[1])
+        return Path(re.search(r"HTMLのパス (.*)", self.where(session))[1])
 
     def test_first_report_without_tools(self):
         self.stop(f"**{GOAL}｜完了** 設計の確認が終わりました。")
@@ -104,13 +120,14 @@ class WorklogTest(unittest.TestCase):
         history = next(self.logs.rglob("HISTORY.md"))
         with history.open("a", encoding="utf-8") as stream:
             stream.write("<script>alert(1)</script>\n")
-        output = self.where()[0]
+        output = self.where()
         self.assertNotIn("**", output)
         self.assertNotIn("DB側", output)
         self.assertIn("2タブ", output)
         page = self.page_path()
         self.assertEqual(page, history.parent / "where.html")
         self.assertIn(str(page), self.setup_command("html"))
+        self.assertIn(str(page), self.execute(self.fallback_command()))
         body = page.read_text(encoding="utf-8")
         self.assertEqual(body.count("<details>"), 2)
         self.assertNotIn("<script", body)
@@ -129,14 +146,63 @@ class WorklogTest(unittest.TestCase):
         self.env.pop("WSL_DISTRO_NAME", None)
         if "microsoft" in os.uname().release.lower():
             self.skipTest("WSL uses the Windows launcher")
-        self.env.update(PATH=str(self.project) + os.pathsep + os.environ["PATH"], DISPLAY=":99")
-        launcher = self.project / "xdg-open"
-        launcher.write_text('#!/bin/sh\necho "$1" > opened\n', encoding="utf-8")
+        self.env.update(PATH=os.pathsep.join([".", str(self.project), str(self.conf)]), DISPLAY=":99")
+        untrusted = self.project / "xdg-open"
+        untrusted.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        untrusted.chmod(0o700)
+        launcher = self.conf / "xdg-open"
+        launcher.write_text('#!/bin/sh\necho "$1" >> opened\n', encoding="utf-8")
         launcher.chmod(0o700)
-        page = self.page_path()
-        self.assertEqual((self.project / "opened").read_text().strip(), str(page))
+        for count, args in enumerate(("", "full"), 1):
+            output = self.where(args=args)
+            self.assertNotIn("HTMLのパス", output)
+            self.assertIn(GOAL, output)
+            page = next(self.logs.rglob("where.html"))
+            self.assertEqual((self.project / "opened").read_text().splitlines(), [str(page)] * count)
         launcher.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-        self.assertIn("ブラウザで", self.where()[0])
+        self.assertIn("ブラウザで", self.where())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Simulate WSL on Linux")
+    def test_windows_launcher_fallback(self):
+        self.stop(f"**{GOAL}｜検証中** 確認中です。\n**次** 同時送信を確認します。")
+        self.env.update(WSL_DISTRO_NAME="Ubuntu", PATH=str(self.conf))
+        windows = r"\\wsl.localhost\Ubuntu\home\user's folder\設定\where.html"
+        self.env["FAKE_WINDOWS_PATH"] = windows
+        opened = self.project / "opened"
+        for name, script in {
+            "wslview": 'echo "$1" >> viewed; exit 1',
+            "wslpath": r'test "$1" = -w && test -f "$2" && printf "%s\n" "$FAKE_WINDOWS_PATH"',
+            "explorer.exe": r'test "$#" = 1 && printf "%s\n" "$1" >> opened',
+        }.items():
+            helper = self.conf / name
+            helper.write_text("#!/bin/sh\n" + script + "\n", encoding="utf-8")
+            helper.chmod(0o700)
+        page = self.page_path()
+        self.assertFalse((self.project / "viewed").exists())
+        self.assertFalse(opened.exists())
+        self.env.pop("CLAUDE_WORKLOG_NO_OPEN")
+        self.assertNotIn("HTMLのパス", self.where())
+        self.assertEqual((self.project / "viewed").read_text().splitlines(), [str(page)])
+        self.assertEqual(opened.read_text().splitlines(), [windows])
+        (self.conf / "wslview").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        self.assertNotIn("HTMLのパス", self.where())
+        self.assertEqual(opened.read_text().splitlines(), [windows])
+        (self.conf / "wslview").unlink()
+        self.env["FAKE_WINDOWS_PATH"] = ""
+        self.assertIn(str(page), self.where())
+        self.assertEqual(opened.read_text().splitlines(), [windows])
+
+    def test_expansion_ignores_other_commands(self):
+        self.task("Edit")
+        self.stop(f"**{GOAL}｜完了** 確認しました。")
+        request = dict(expansion_type="slash_command", command_name="where",
+                       command_source="userSettings", command_args="")
+        for change in (dict(command_name="wherever"), dict(command_args="full; echo bad"),
+                       dict(command_source="projectSettings"), dict(command_source="plugin"),
+                       dict(expansion_type="mcp_prompt"), dict(agent_id="worker")):
+            self.assertFalse(self.fire("UserPromptExpansion", **dict(request, **change)))
+        self.assertFalse(list(self.logs.rglob("*.html")))
+        self.assertEqual(self.setup_command("history").count("## "), 1)
 
     def test_read_only_worklog(self):
         self.task("Edit")
@@ -187,6 +253,8 @@ class WorklogTest(unittest.TestCase):
         self.setup_command("check")
         installed = self.config.read_bytes()
         self.assertEqual(self.hooks["Stop"][0], self.original_hook)
+        self.assertEqual(len(self.hooks["UserPromptExpansion"]), 2)
+        self.assertEqual(self.hooks["UserPromptExpansion"][0]["matcher"], "^other$")
         self.setup_command("install")
         self.assertEqual(self.config.read_bytes(), installed)
         backups = list((self.conf / "worklog-backups").glob("*.json"))
@@ -214,15 +282,15 @@ class WorklogTest(unittest.TestCase):
         self.assertIn("まだ", self.setup_command("map"))
         self.assertFalse(self.fire("SessionStart"))
         self.assertFalse(self.stop("短い質問への答えです。"))
-        self.assertIn("まだ", self.where()[0])
+        self.assertIn("まだ", self.where())
         self.task("Edit", uid="e1")
         self.task("Edit", uid="e1")
         self.assertIn("編集1回", self.setup_command("status", self.project / "src"))
-        self.assertEqual(self.stop("直しました。")["decision"], "block")
-        self.assertFalse(self.stop(
-            f"**{GOAL}｜調査中** 同じ注文が2件登録されました。\n**次** 発行処理を確認します。",
-            again=True,
-        ))
+        self.task("TaskUpdate", {"taskId": "1", "metadata": {"worklog": {
+            "goal": GOAL, "stage": "調査中", "result": "同じ注文が2件登録されました。",
+            "next": "発行処理を確認します。",
+        }}})
+        self.assertFalse(self.stop("同じ注文が2件登録されるのを確認しました。"))
         for source in ("compact", "resume"):
             self.assertIn(GOAL, str(self.fire("SessionStart", source=source)))
         self.assertIn("別セッション", str(self.fire("SessionStart", sid="new")))
@@ -230,9 +298,9 @@ class WorklogTest(unittest.TestCase):
         self.assertIn("まだ", self.setup_command("map", self.other))
         self.task("Edit", sid="beta")
         self.stop("**別の課題｜完了** 文言を修正し、表示を確認しました。", sid="beta")
-        self.assertNotIn("別の課題", self.where()[0])
-        self.assertIn("別の課題", self.where("beta")[0])
-        self.assertIn("別セッション", self.where("new")[0])
+        self.assertNotIn("別の課題", self.where())
+        self.assertIn("別の課題", self.where("beta"))
+        self.assertIn("別セッション", self.where("new"))
 
     def test_history_and_map(self):
         self.task("TaskCreate", {"subject": GOAL + "｜一意制約を追加する"}, {"task": {"id": "1"}})
@@ -258,15 +326,65 @@ class WorklogTest(unittest.TestCase):
 
         # Asking for a map should not change the work it describes.
         self.task("Skill", {"skill": "where"})
-        self.task("Bash", {"command": self.where()[1]})
+        self.task("Bash", {"command": self.fallback_command()})
         self.assertFalse(self.stop("進捗です。"))
         self.assertEqual(history, self.setup_command("history"))
 
+    def test_plain_replies_and_background_worklog(self):
+        rules = (self.conf / "rules/claude-work-replies.md").read_text(encoding="utf-8")
+        reminder = self.task("TaskCreate", {"subject": GOAL + "｜登録を修正"}, {"task":{"id":"1"}})
+        for marker in ("**目的｜", "**短い目的｜", "**判断**", "**未確認**", "**次**"):
+            self.assertNotIn(marker, rules + str(reminder))
+        self.task("Edit")
+        args = {
+            "taskId": "1", "status": "completed", "description": "private_description",
+            "metadata": {"other": "private_metadata", "worklog": {
+                "stage": "検証中", "result": "連続送信でも1件でした。",
+                "decision": "DBで重複を防ぎます。", "open": "同時送信",
+                "next": "2タブで確認します。", "unknown": "unrelated_field",
+            }},
+        }
+        for _ in range(2):
+            self.task("TaskUpdate", args, uid="report-1")
+        self.assertFalse(self.stop("修正しました。private_reply"))
+        history = self.setup_command("history")
+        self.assertEqual(history.count("## "), 1)
+        page = self.page_path().read_text(encoding="utf-8")
+        for item in (GOAL, "検証中", "連続送信でも1件", "DBで重複", "同時送信", "2タブ", "編集1回"):
+            self.assertIn(item, history)
+            self.assertIn(item, page)
+        self.assertIn("2タブ", self.where())
+        self.task("TaskUpdate", {"taskId": "1", "metadata": {"worklog": {
+            "stage": "完了", "result": "同時送信も確認しました。", "decision": "password=TEST_ONLY",
+        }}})
+        self.assertFalse(self.stop("テストも通りました。"))
+        self.assertNotIn("次の一手", self.page_path().read_text(encoding="utf-8"))
+        self.assertEqual(self.setup_command("history").count("## "), 2)
+        content = "".join(p.read_text(encoding="utf-8") for p in self.logs.rglob("*") if p.is_file())
+        for secret in ("private_description", "private_metadata", "unrelated_field", "private_reply", "TEST_ONLY"):
+            self.assertNotIn(secret, content)
+
+    def test_no_report_never_requires_a_second_reply(self):
+        self.task("TaskCreate", {"subject": GOAL + "｜検証"}, {"task": {"id": "1"}})
+        self.task("TaskUpdate", {"taskId": "1", "status": "in_progress"})
+        self.task("Edit")
+        self.assertFalse(self.stop("修正しました。private_reply"))
+        history = self.setup_command("history")
+        for item in (GOAL, "検証", "編集1回", "未確認"):
+            self.assertIn(item, history)
+        self.assertNotIn("private_reply", history)
+        bad = {"goal": GOAL, "stage": "完了", "result": "invalid_success"}
+        self.task("TaskUpdate", {"metadata": {"worklog": bad}}, {"success": False})
+        self.task("TaskUpdate", {"metadata": {"worklog": dict(bad, open="検証")}})
+        self.task("TaskUpdate", {"metadata": {"worklog": "invalid"}})
+        self.assertFalse(self.stop("対応中です。"))
+        self.assertNotIn("invalid_success", self.setup_command("history"))
+        self.assertIn("工程更新失敗", self.setup_command("status"))
+
     def test_failure_and_interruption(self):
         self.task("Bash")
-        self.assertEqual(self.stop("実装しました。")["decision"], "block")
-        self.assertFalse(self.stop("報告を追加できません。", again=True))
-        self.assertIn("要点の記載なし", self.setup_command("status"))
+        self.assertFalse(self.stop("実装しました。"))
+        self.assertIn("操作記録", self.setup_command("status"))
         for event in ("Interrupt", "SessionEnd", "StopFailure"):
             self.task("Write")
             self.assertFalse(self.fire(event))

@@ -30,7 +30,8 @@ ROOT=Path(os.environ.get("CLAUDE_CONFIG_DIR") or str(Path.home()/".claude")).exp
 SETTINGS=ROOT/"settings.json"
 RUNTIME=ROOT/"hooks"/"claude_work.py"
 # Only these hooks are added. A failure never grants tool permissions.
-EVENTS=("SessionStart","PostToolUse","PostToolUseFailure","Stop","StopFailure","Interrupt","SessionEnd")
+EVENTS=("SessionStart","UserPromptExpansion","PostToolUse","PostToolUseFailure","Stop","StopFailure","Interrupt","SessionEnd")
+MATCHERS={"UserPromptExpansion": "^where$"}
 
 SOURCE = Path(__file__).resolve().parent
 FILE_PATHS = (
@@ -107,6 +108,8 @@ def adjust(obj,mode):
             if not owned:
                 keep.append(group)
                 continue
+            if mode=="check" and name in MATCHERS and group.get("matcher")!=MATCHERS[name]:
+                errors.append(name)
             found+=owned
             rest=[h for h in handlers if not mine(h)]
             if rest:
@@ -116,7 +119,10 @@ def adjust(obj,mode):
                 errors.append(name)
             continue
         if mode=="install":
-            keep.append({"hooks":[{"type":"command","command":command(),"timeout":10}]})
+            entry={"hooks":[{"type":"command","command":command(),"timeout":10}]}
+            if name in MATCHERS:
+                entry["matcher"]=MATCHERS[name]
+            keep.append(entry)
         if keep:
             root[name]=keep
         elif found:

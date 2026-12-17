@@ -18,9 +18,9 @@ from pathlib import Path
 BASE = Path(__file__).resolve().parent.parent / "worklog"
 HEAD = re.compile(r"^\*\*([^*|｜\n]{1,64})[｜|]([^*|｜\n]{1,18})\*\*\s*[：:]?\s*(.{2,})$")
 FIELDS = {"判断": "decision", "未確認": "open", "次": "next"}
-GUIDE = ("作業の最終報告は先頭行を「**目的｜工程** 今回の具体的な結果。」にする。"
-         "未完なら最後に「**次** 一手」を付ける。完了条件を満たしたら工程を「完了」とする。"
-         "実装と検証を区別し、機密情報は書かない。指定された出力形式は優先。")
+GUIDE = ("返信に記録用の定型行を付けない。TaskUpdateでmetadataが使える場合は、"
+         "工程の更新時にmetadata.worklogへgoal, stage, resultと必要なdecision, open, nextを記録する。"
+         "機密情報は含めない。")
 HIDE = re.compile(r"(?i)(?:https?://|www\.|\bBearer\b|(?:api[_ -]?key|password|passwd|secret|token|cookie|authorization|credentials?|パスワード|トークン|秘密鍵|暗証番号|認証情報)\s*[=:：]|gh[pousr]_|github_pat_|sk-[a-z0-9_-]{8,}|AKIA[A-Z\d]{12}|-----BEGIN |[\w.+-]+@[\w.-]+\.\w+|[A-Za-z0-9+/=_-]{35,}|(?:\d[ -]?){10,})")
 TASK = {"TaskCreate","TaskUpdate","TodoWrite"}
 SKIP = {"AskUserQuestion","ToolSearch","TaskList","TaskGet","EnterPlanMode","ExitPlanMode","EnterWorktree","ExitWorktree"}
@@ -90,6 +90,7 @@ def latest(folder, sid):
         return None,False
     return max(files,key=lambda p:p.stat().st_mtime_ns),bool(sid)
 def summary(text):
+    """Accept reports from older sessions without requiring any reply format."""
     lines = text.strip().splitlines()
     if not lines:
         return None
@@ -116,6 +117,29 @@ def summary(text):
     if stage=="完了" and (entry.get("next") or entry.get("open")):
         return None
     return entry
+
+
+def task_report(args, run):
+    """Read only the dedicated worklog fields, never the task description or other metadata."""
+    metadata = args.get("metadata")
+    report = metadata.get("worklog") if isinstance(metadata, dict) else None
+    if not isinstance(report, dict):
+        return None
+    goal = clean(report.get("goal"), 64) or run.get("goal")
+    stage = clean(report.get("stage"), 18)
+    result = clean(report.get("result"))
+    if not (goal and stage and result):
+        return None
+    row = dict(goal=goal, stage=stage, result=result)
+    for field in FIELDS.values():
+        value = clean(report.get(field))
+        if value:
+            row[field] = value
+    if stage == "完了" and ("open" in row or "next" in row):
+        return None
+    return row
+
+
 def tally(counts):
     return "、".join(k+str(v)+"回" for k,v in sorted(counts.items()))
 def record(folder, row):
@@ -207,7 +231,7 @@ def update_task(run,tool,args,reply):
             done=run.setdefault("done",[])
             if title not in done:
                 done.append(title)
-            if run.get("label")==title:
+            if run.get("label") in (title, "計画中　" + title):
                 run.pop("label",None)
         elif status=="in_progress":
             run["label"]=title
@@ -226,11 +250,14 @@ def tool_event(folder,data,obj,event):
             pass
     run=data.setdefault("run",{"counts":{},"seen":[]})
     uid=key(obj["tool_use_id"]) if obj.get("tool_use_id") else ""
-    if uid and uid in run["seen"]:
+    if uid and (uid in run["seen"] or uid == data.get("last_report_id")):
         return
     if uid:
         run["seen"]=(run["seen"]+[uid])[-256:]
-    failed=event=="PostToolUseFailure"
+    reply = obj.get("tool_response")
+    failed = event == "PostToolUseFailure" or (
+        tool in TASK and isinstance(reply, dict) and reply.get("success") is False
+    )
     op=("工程更新" if tool in TASK else NAMES.get(tool,"外部ツール" if tool.startswith("mcp__") else "ツール"))
     counts=run["counts"]
     name=op+("失敗" if failed else "")
@@ -240,9 +267,16 @@ def tool_event(folder,data,obj,event):
     if tool in TASK and not failed:
         if not run.get("tasks") and data.get("tasks"):
             run["tasks"]=data["tasks"].copy()
-        update_task(run,tool,args,obj.get("tool_response"))
+        update_task(run,tool,args,reply)
         data["tasks"]=dict(list(run.get("tasks",{}).items())[-50:])
-    if tool in ("Write","Edit","NotebookEdit","MultiEdit","Bash","PowerShell","TaskUpdate","TodoWrite","Agent","Task") or tool=="Skill" and args.get("skill")=="write-docs":
+        if tool == "TaskUpdate":
+            row = task_report(args, run)
+            if row:
+                if uid:
+                    data["last_report_id"] = uid
+                finish(folder, data, row)
+                return
+    if tool in ("Write","Edit","NotebookEdit","MultiEdit","Bash","PowerShell","TaskCreate","TaskUpdate","TodoWrite","Agent","Task") or tool=="Skill" and args.get("skill")=="write-docs":
         run["substantial"]=True
     n=sum(counts.values())
     persist(folder,data)
@@ -271,20 +305,13 @@ def handle(event,obj,proj,sid):
             return
         if not run:
             return
-        needs=run.get("substantial") or sum(run["counts"].values())>=3
-        exact=text.lstrip().startswith(("{","[","```","~~~","<?xml","<!DOCTYPE"))
-        if needs and not exact and not run.get("asked") and not obj.get("stop_hook_active") and not obj.get("background_tasks"):
-            run["asked"]=True
-            persist(folder,data)
-            emit({"decision":"block","reason":"作業の要点が未記録です。再実行や長い再掲はせず、結果行と必要な補足だけを返してください。"+GUIDE+" 指定書式のため追記できなければ書式を維持してください。"})
-            return
-        if not needs and data.get("last"):
+        if not run.get("substantial") and data.get("last"):
             simple={"at":stamp(),"goal":"参照","stage":"操作記録","result":tally(run["counts"])+"。作業結果の更新はありません。"}
             record(folder,simple)
             data.pop("run",None)
             persist(folder,data)
             return
-        why="要点の記載なし" if needs else "参照記録"
+        why="操作記録" if run.get("substantial") else "参照記録"
     elif event in ("Interrupt","StopFailure","SessionEnd") and run:
         why={"Interrupt":"中断","StopFailure":"応答エラー","SessionEnd":"終了時に未報告"}[event]
     else:
@@ -293,6 +320,8 @@ def handle(event,obj,proj,sid):
     row.update(stage=why,open="この工程の結果は未確認です。",next="最後の作業と実際の変更・確認結果を照合する。")
     if run.get("label"):
         row["result"]="最後の工程　"+run["label"]
+    elif run.get("done"):
+        row["result"]="終了した工程　"+run["done"][-1]
     finish(folder,data,row)
 def hook():
     obj=json.load(sys.stdin)
@@ -301,6 +330,17 @@ def hook():
     if not sid or not obj.get("cwd"):
         raise ValueError("session_id / cwd missing")
     if obj.get("agent_id"):
+        return
+    if event == "UserPromptExpansion":
+        # Only the personal slash command can request a desktop launch. Never
+        # interpret the prompt or arguments as a file name or shell command.
+        if (obj.get("expansion_type") == "slash_command"
+                and obj.get("command_source") in ("userSettings", "user")
+                and obj.get("command_name") == "where"
+                and (obj.get("command_args") or "").strip() in ("", "full")):
+            # display() takes its own shared lock, even on a read-only worklog.
+            result = display("html", sid, cwd=obj["cwd"], from_hook=True)
+            context(event, "[where-result]\n" + result)
         return
     proj=project(obj["cwd"])
     with locked(proj):
@@ -492,33 +532,53 @@ def render_page(data, here, other):
     )
 
 
-def open_page(path):
+def open_page(path, cwd):
     """Use the desktop's default application without a shell or a local server."""
     import shutil
     import subprocess
+    from pathlib import PureWindowsPath
 
     if os.environ.get("CLAUDE_WORKLOG_NO_OPEN") == "1":
         return False
+
+    # Command hooks run on the host. Do not resolve launchers from the project
+    # or a relative PATH entry, including helpers called by the launcher.
+    root = Path(os.environ.get("CLAUDE_PROJECT_DIR") or cwd).resolve()
+    search = os.pathsep.join(
+        d for d in os.get_exec_path()
+        if os.path.isabs(d) and not Path(os.path.realpath(d)).is_relative_to(root)
+    ) or "/usr/bin:/bin"
+    env = dict(os.environ, PATH=search)
+
+    def launch(*command):
+        try:
+            return subprocess.run(
+                command, env=env, timeout=3, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ).returncode == 0
+        except OSError:
+            return False
+
     try:
         if sys.platform == "darwin":
-            cmd = ["/usr/bin/open", str(path)]
-        elif os.environ.get("WSL_DISTRO_NAME") or "microsoft" in os.uname().release.lower():
-            if shutil.which("wslview"):
-                cmd = ["wslview", str(path)]
-            else:
-                windows = subprocess.check_output(
-                    ["wslpath", "-w", str(path)], text=True, timeout=3, stderr=subprocess.DEVNULL
-                ).strip()
-                cmd = ["explorer.exe", windows]
-        elif os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
-            cmd = ["xdg-open", str(path)]
-        else:
-            return False
-        return subprocess.run(
-            cmd, timeout=5, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        ).returncode == 0
+            return launch("/usr/bin/open", str(path))
+        if os.environ.get("WSL_DISTRO_NAME") or "microsoft" in os.uname().release.lower():
+            viewer = shutil.which("wslview", path=search)
+            if viewer and launch(viewer, str(path)):
+                return True
+            windows = subprocess.check_output(
+                ["wslpath", "-w", str(path)], text=True, timeout=2, env=env,
+                stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ).rstrip("\r\n")
+            if not PureWindowsPath(windows).is_absolute() or PureWindowsPath(windows).name != path.name:
+                return False
+            explorer = shutil.which("explorer.exe", path=search) or "/mnt/c/Windows/explorer.exe"
+            return launch(explorer, windows)
+        if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+            return launch("xdg-open", str(path))
+        return False
     except (OSError, subprocess.SubprocessError, UnicodeError):
+        # A timed-out launcher may already have handed the file to the browser.
         return False
 
 
@@ -533,48 +593,48 @@ def save_view(here, suffix, content):
     return target
 
 
-def display(mode,session):
-    pr=project(os.getcwd())
-    sid=key(session) if session else ""
+def display(mode, session, *, cwd=None, from_hook=False):
+    pr = project(cwd or os.getcwd())
+    sid = key(session) if session else ""
+    empty = "この作業場所にはまだ記録がありません。"
     if not pr.is_dir():
-        print("この作業場所にはまだ記録がありません。")
-        return
+        return empty
     with read_locked(pr):
-        path,other=latest(pr,sid)
+        path, other = latest(pr, sid)
         if not path:
-            print("この作業場所にはまだ記録がありません。")
-            return
-        data=load(path)
-        row=view(data)
+            return empty
+        data = load(path)
+        row = view(data)
         if not row:
-            print("この作業場所にはまだ記録がありません。")
-            return
-        here=path.parent
-        if other:
-            print("同じ作業場所の別セッションの直近記録です。")
-        if mode=="history":
-            target=here/"HISTORY.md"
-            print(target.read_text(encoding="utf-8") if target.exists() else "完了した作業の記録はまだありません。")
-            return
+            return empty
+        here = path.parent
+        lines = ["同じ作業場所の別セッションの直近記録です。"] if other else []
+        if mode == "history":
+            target = here / "HISTORY.md"
+            lines.append(target.read_text(encoding="utf-8") if target.exists() else "完了した作業の記録はまだありません。")
+            return "\n".join(lines)
         if mode != "html":
-            print(format_state(row))
-            if mode=="map":
+            lines.append(format_state(row))
+            if mode == "map":
                 chart = save_view(here, "svg", visualize(data, other))
-                print("\n図のパス", chart)
-            print("記録の場所", here)
-            return
-        print(f"{row['goal']} ｜ {row['stage']}　{row['result']}")
+                lines.append(f"\n図のパス {chart}")
+            lines.append(f"記録の場所 {here}")
+            return "\n".join(lines)
+        lines.append(f"{row['goal']} ｜ {row['stage']}　{row['result']}")
         if row.get("next"):
-            print("次　" + row["next"])
+            lines.append("次　" + row["next"])
         try:
             page = save_view(here, "html", render_page(data, here, other))
         except OSError as error:
-            print("HTMLを生成できませんでした。", type(error).__name__)
-            return
+            lines.append("HTMLを生成できませんでした。 " + type(error).__name__)
+            return "\n".join(lines)
     # Release the shared lock before waiting for the desktop application.
-    if not open_page(page):
-        print("ブラウザで次のファイルを開いてください。")
-    print("HTMLのパス", page)
+    opened = open_page(page, cwd or os.getcwd())
+    if not opened:
+        lines.append("ブラウザで次のファイルを開いてください。")
+    if not opened or not from_hook:
+        lines.append(f"HTMLのパス {page}")
+    return "\n".join(lines)
 
 
 def main():
@@ -589,6 +649,6 @@ def main():
         except Exception as e:
             emit({"systemMessage":"作業記録を更新できませんでした。空き容量と権限を確認してください。種類 "+type(e).__name__})
     else:
-        display(args.mode,args.session)
+        print(display(args.mode,args.session))
 if __name__=="__main__":
     main()
